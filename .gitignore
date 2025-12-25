@@ -1,0 +1,15 @@
+# MacOS
+.DS_Store
+
+# Config / secrets
+config.php
+
+# Logs
+*.log
+
+# Vendor (composer kullanıyorsan)
+vendor/
+
+# Node (varsa)
+node_modules/
+
