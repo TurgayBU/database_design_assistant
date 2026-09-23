@@ -13,3 +13,5 @@ vendor/
 # Node (varsa)
 node_modules/
 
+# JetBrains IDE
+.idea/
