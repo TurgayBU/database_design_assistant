@@ -54,31 +54,45 @@ Business Rules:
 $rules_text
 ";
 //This prompt made for the our database format
-
-$url = "https://api.openai.com/v1/chat/completions";
+$url   = "https://api.groq.com/openai/v1/chat/completions";
+$model = "openai/gpt-oss-120b";
 
 $data = [
-    "model" => "gpt-4o-mini",  
+    "model" => $model,
     "messages" => [
-        ["role" => "user", "content" => $prompt]
-    ]
+        ["role" => "system", "content" => "You are a database modeling assistant. Return ONLY valid JSON."],
+        ["role" => "user",   "content" => $prompt]
+    ],
+    "temperature" => 0.2,
+    "response_format" => ["type" => "json_object"]
 ];
 
 $curl = curl_init();
-
 curl_setopt_array($curl, [
-    CURLOPT_URL => $url,
-    CURLOPT_POST => true,
+    CURLOPT_URL            => $url,
+    CURLOPT_POST           => true,
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_HTTPHEADER => [
+    CURLOPT_HTTPHEADER     => [
         "Content-Type: application/json",
-        $api_key3
+        "Authorization: Bearer " . $api_key3
     ],
-    CURLOPT_POSTFIELDS => json_encode($data)
+    CURLOPT_POSTFIELDS     => json_encode($data),
+    CURLOPT_TIMEOUT        => 90
 ]);
+
 $response = curl_exec($curl);
-if ($response === false) {
-    die("Curl error: " . curl_error($curl));
+$httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+$curlErr  = curl_error($curl);
+curl_close($curl);
+
+if ($curlErr) {
+    die("cURL hatası: " . htmlspecialchars($curlErr));
+}
+
+if ($httpCode !== 200) {
+    echo "<h3>Groq API Hatası (HTTP $httpCode)</h3>";
+    echo "<pre>" . htmlspecialchars($response) . "</pre>";
+    exit;
 }
 
 $result = json_decode($response, true);

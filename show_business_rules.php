@@ -31,32 +31,68 @@ $generated_tables = trim($row['generated_tables']);
    3️⃣ Markdown tablo → HTML tablo
 ------------------------------------------------- */
 function markdownTableToHtml($markdown) {
+    // Satırlara böl, boş satırları temizle
     $lines = array_values(array_filter(array_map('trim', explode("\n", $markdown))));
 
-    if (count($lines) < 3) {
+    // Tablo satırlarını bul: içinde | olan ve en az 2 tane olan satırlar
+    $tableLines = [];
+    foreach ($lines as $line) {
+        if (substr_count($line, '|') >= 2) {
+            $tableLines[] = $line;
+        }
+    }
+
+    if (count($tableLines) < 2) {
         return "<p>Gösterilecek tablo bulunamadı.</p>";
     }
 
-    // Header
-    $headers = array_map('trim', explode('|', trim($lines[0], '|')));
-    $html = '<table class="br-table"><thead><tr>';
+    // Header satırını bul (ilk | içeren satır)
+    $headerLine = array_shift($tableLines);
 
+    // Separator satırını atla (---- gibi)
+    if (!empty($tableLines) && preg_match('/^[\|\s\-:]+$/', $tableLines[0])) {
+        array_shift($tableLines);
+    }
+
+    // Header parse
+    $headers = array_map('trim', explode('|', trim($headerLine, '|')));
+    $headers = array_map(function($h) {
+        // **bold** işaretlerini temizle
+        return trim(str_replace(['**', '__', '*', '_'], '', $h));
+    }, $headers);
+
+    $html = '<table class="br-table"><thead><tr>';
     foreach ($headers as $h) {
         $html .= "<th>" . htmlspecialchars($h) . "</th>";
     }
     $html .= '</tr></thead><tbody>';
 
-    // Rows (skip header + separator)
-    for ($i = 2; $i < count($lines); $i++) {
-        $cols = array_map('trim', explode('|', trim($lines[$i], '|')));
-        $html .= '<tr>';
+    // Satırları işle
+    foreach ($tableLines as $line) {
+        $cols = array_map('trim', explode('|', trim($line, '|')));
 
+        // Sadece header sayısı kadar kolon varsa göster
+        if (count($cols) < 2) continue;
+
+        $html .= '<tr>';
         foreach ($cols as $index => $col) {
+            // Markdown işaretlerini temizle
+            $cleanCol = $col;
+            $cleanCol = preg_replace('/\*\*(.+?)\*\*/', '$1', $cleanCol); // **bold** → bold
+            $cleanCol = preg_replace('/\*(.+?)\*/', '$1', $cleanCol);     // *italic* → italic
+            $cleanCol = preg_replace('/`(.+?)`/', '$1', $cleanCol);       // `code` → code
+            $cleanCol = preg_replace('/__(.+?)__/', '$1', $cleanCol);     // __bold__
+            $cleanCol = preg_replace('/_(.+?)_/', '$1', $cleanCol);       // _italic_
+            $cleanCol = trim($cleanCol);
+
+            // Type kolonuysa badge göster
             if (isset($headers[$index]) && strtolower($headers[$index]) === 'type') {
-                $type = strtolower($col);
-                $html .= '<td><span class="badge badge-' . $type . '">' . htmlspecialchars($col) . '</span></td>';
+                $type = strtolower(trim($cleanCol));
+                // Sadece tek harf veya bilinen tipler için badge
+                $badgeClass = 'badge-' . preg_replace('/[^a-z]/', '', $type);
+                $html .= '<td><span class="badge ' . $badgeClass . '">' . htmlspecialchars($cleanCol) . '</span></td>';
             } else {
-                $html .= '<td>' . htmlspecialchars($col) . '</td>';
+                $html .= '<td>' . htmlspecialchars($cleanCol) . '</td>';
             }
         }
         $html .= '</tr>';

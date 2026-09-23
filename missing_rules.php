@@ -11,7 +11,6 @@ if (!isset($_GET['project_id']) || !is_numeric($_GET['project_id'])) {
 $project_id = (int)$_GET['project_id'];
 
 /* ---------------- LOAD DATA ---------------- */
-
 function fetchAll($conn, $sql) {
     $res = $conn->query($sql);
     if (!$res) {
@@ -23,25 +22,20 @@ function fetchAll($conn, $sql) {
 $current_rules = fetchAll($connection,
     "SELECT input_rules, generated_tables FROM generations WHERE id=$project_id"
 );
-
 $entities = fetchAll($connection,
     "SELECT name, description FROM entities WHERE project_id=$project_id"
 );
-
 $relations = fetchAll($connection,
     "SELECT name, description FROM relationships WHERE project_id=$project_id"
 );
-
 $attributes = fetchAll($connection,
     "SELECT entity_name, name, data_type, is_pk, is_fk FROM attributes WHERE project_id=$project_id"
 );
-
 $constraints = fetchAll($connection,
     "SELECT rule_reference, description FROM constraints WHERE project_id=$project_id"
 );
 
 /* ---------------- PROMPT ---------------- */
-
 $prompt = "
 You are a database design assistant.
 
@@ -101,53 +95,61 @@ Constraints:
 " . json_encode($constraints, JSON_PRETTY_PRINT) . "
 ";
 
-/* ---------------- CHATGPT CALL ---------------- */
+/* ---------------- GROQ API ---------------- */
+$url   = "https://api.groq.com/openai/v1/chat/completions";
+$model = "openai/gpt-oss-120b";
 
 $data = [
-    "model" => "gpt-4o-mini",
+    "model" => $model,
     "messages" => [
-        ["role" => "user", "content" => $prompt]
-    ]
+        ["role" => "system", "content" => "You are a database design assistant. Return ONLY valid JSON."],
+        ["role" => "user",   "content" => $prompt]
+    ],
+    "temperature" => 0.2,
+    "response_format" => ["type" => "json_object"]
 ];
 
-$curl = curl_init("https://api.openai.com/v1/chat/completions");
+$curl = curl_init($url);
 curl_setopt_array($curl, [
-    CURLOPT_POST => true,
+    CURLOPT_POST           => true,
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_HTTPHEADER => [
+    CURLOPT_HTTPHEADER     => [
         "Content-Type: application/json",
-        $api_key3
+        "Authorization: Bearer " . $api_key3
     ],
-    CURLOPT_POSTFIELDS => json_encode($data)
+    CURLOPT_POSTFIELDS     => json_encode($data),
+    CURLOPT_TIMEOUT        => 90
 ]);
 
 $response = curl_exec($curl);
-
-if ($response === false) {
-    die("CURL ERROR: " . curl_error($curl));
-}
-
-$http = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+$httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+$curlErr  = curl_error($curl);
 curl_close($curl);
 
-/* ===== DECODE ONCE ===== */
-$decoded = json_decode($response, true);
+if ($curlErr) {
+    die("CURL ERROR: " . htmlspecialchars($curlErr));
+}
 
-if (!isset($decoded["choices"][0]["message"]["content"])) {
-    echo "<pre>";
-    print_r($decoded);
+if ($httpCode !== 200) {
+    echo "<h3>Groq API Hatası (HTTP $httpCode)</h3>";
+    echo "<pre>" . htmlspecialchars($response) . "</pre>";
     exit;
 }
 
-$content = $decoded["choices"][0]["message"]["content"];
+$decoded = json_decode($response, true);
 
-/* ---- REMOVE ```json fences if present ---- */
-$content = trim($content);
+if (!isset($decoded["choices"][0]["message"]["content"])) {
+    echo "<h3>Beklenmeyen cevap</h3><pre>";
+    print_r($decoded);
+    echo "</pre>";
+    exit;
+}
+
+$content = trim($decoded["choices"][0]["message"]["content"]);
 $content = preg_replace('/^```json/i', '', $content);
 $content = preg_replace('/```$/', '', $content);
 $content = trim($content);
 
-/* ---- DECODE JSON ---- */
 $aiJson = json_decode($content, true);
 
 if (json_last_error() !== JSON_ERROR_NONE) {
@@ -156,11 +158,9 @@ if (json_last_error() !== JSON_ERROR_NONE) {
     exit;
 }
 
-/* ---- NORMALIZE FORMAT ---- */
 if (isset($aiJson["new_business_rules"])) {
     $rules = $aiJson["new_business_rules"];
 } elseif (is_array($aiJson)) {
-    // model returned array directly
     $rules = $aiJson;
 } else {
     echo "<pre>UNEXPECTED JSON STRUCTURE</pre>";
@@ -168,8 +168,7 @@ if (isset($aiJson["new_business_rules"])) {
     exit;
 }
 
-/* ---------------- INSERT BUSINESS RULES ---------------- */
-
+/* ---------------- INSERT ---------------- */
 $insertRule = $connection->prepare("
     INSERT INTO derived_business_rules
     (project_id, rule_text, source)
@@ -184,210 +183,319 @@ $insertErac = $connection->prepare("
     VALUES (?, ?, ?, ?, ?, ?, ?)
 ");
 
+if (!$insertRule || !$insertErac) {
+    die("Prepare error: " . $connection->error);
+}
+
 foreach ($rules as $rule) {
 
-    /* ---------- INSERT BUSINESS RULE ---------- */
+    if (empty($rule["rule_text"])) continue;
+
     $ruleText = $rule["rule_text"];
 
-    $insertRule->bind_param(
-        "is",
-        $project_id,
-        $ruleText
-    );
-    $insertRule->execute();
+    $insertRule->bind_param("is", $project_id, $ruleText);
+    if (!$insertRule->execute()) {
+        echo "Rule insert error: " . $insertRule->error . "<br>";
+        continue;
+    }
 
     $derivedRuleId = $insertRule->insert_id;
 
     /* ---------- ENTITY ---------- */
     if (!empty($rule["erac"]["entity"])) {
-        $type = "ENTITY";
+        $type          = "ENTITY";
         $componentName = $rule["erac"]["entity"];
-        $description = $ruleText;
-        $relatedEntity = null;
-        $extraInfo = null;
+        $description   = $ruleText;
+        $relatedEntity = "";
+        $extraInfo     = "{}";
 
         $insertErac->bind_param(
             "iisssss",
-            $project_id,
-            $derivedRuleId,
-            $type,
-            $componentName,
-            $description,
-            $relatedEntity,
-            $extraInfo
+            $project_id, $derivedRuleId, $type,
+            $componentName, $description,
+            $relatedEntity, $extraInfo
         );
-
         $insertErac->execute();
     }
 
     /* ---------- RELATIONSHIP ---------- */
     if (!empty($rule["erac"]["relationship"]["name"])) {
-        $type = "RELATIONSHIP";
+        $type          = "RELATIONSHIP";
         $componentName = $rule["erac"]["relationship"]["name"];
-        $description = $rule["erac"]["relationship"]["description"];
-        $relatedEntity = null;
-        $extraInfo = json_encode([
-            "cardinality" => $rule["erac"]["relationship"]["cardinality"]
+        $description   = $rule["erac"]["relationship"]["description"] ?? "";
+        $relatedEntity = "";
+        $extraInfo     = json_encode([
+            "cardinality" => $rule["erac"]["relationship"]["cardinality"] ?? "1:N"
         ]);
 
         $insertErac->bind_param(
             "iisssss",
-            $project_id,
-            $derivedRuleId,
-            $type,
-            $componentName,
-            $description,
-            $relatedEntity,
-            $extraInfo
+            $project_id, $derivedRuleId, $type,
+            $componentName, $description,
+            $relatedEntity, $extraInfo
         );
-
         $insertErac->execute();
     }
 
     /* ---------- ATTRIBUTE ---------- */
     if (!empty($rule["erac"]["attribute"]["name"])) {
-        $type = "ATTRIBUTE";
+        $type          = "ATTRIBUTE";
         $componentName = $rule["erac"]["attribute"]["name"];
-        $description = $ruleText;
-        $relatedEntity = $rule["erac"]["attribute"]["entity"];
-        $extraInfo = json_encode([
-            "data_type" => $rule["erac"]["attribute"]["data_type"],
-            "is_pk" => $rule["erac"]["attribute"]["is_pk"],
-            "is_fk" => $rule["erac"]["attribute"]["is_fk"]
+        $description   = $ruleText;
+        $relatedEntity = $rule["erac"]["attribute"]["entity"] ?? "";
+        $extraInfo     = json_encode([
+            "data_type" => $rule["erac"]["attribute"]["data_type"] ?? "VARCHAR",
+            "is_pk"     => $rule["erac"]["attribute"]["is_pk"] ?? false,
+            "is_fk"     => $rule["erac"]["attribute"]["is_fk"] ?? false
         ]);
 
         $insertErac->bind_param(
             "iisssss",
-            $project_id,
-            $derivedRuleId,
-            $type,
-            $componentName,
-            $description,
-            $relatedEntity,
-            $extraInfo
+            $project_id, $derivedRuleId, $type,
+            $componentName, $description,
+            $relatedEntity, $extraInfo
         );
-
         $insertErac->execute();
     }
 
     /* ---------- CONSTRAINT ---------- */
     if (!empty($rule["erac"]["constraint"]["type"])) {
-        $type = "CONSTRAINT";
+        $type          = "CONSTRAINT";
         $componentName = $rule["erac"]["constraint"]["type"];
-        $description = $rule["erac"]["constraint"]["description"];
-        $relatedEntity = null;
-        $extraInfo = json_encode([
+        $description   = $rule["erac"]["constraint"]["description"] ?? "";
+        $relatedEntity = "";
+        $extraInfo     = json_encode([
             "constraint_type" => $rule["erac"]["constraint"]["type"]
         ]);
 
         $insertErac->bind_param(
             "iisssss",
-            $project_id,
-            $derivedRuleId,
-            $type,
-            $componentName,
-            $description,
-            $relatedEntity,
-            $extraInfo
+            $project_id, $derivedRuleId, $type,
+            $componentName, $description,
+            $relatedEntity, $extraInfo
         );
-
         $insertErac->execute();
     }
 }
-$derived_erac=fetchAll($connection,
+
+$derived_erac = fetchAll($connection,
     "SELECT * FROM derived_erac WHERE project_id=$project_id"
 );
-/* ---------------- OUTPUT ---------------- */
-echo "<html><head><title>Generated Business Rules & ERAC</title><style>
-    body { font-family: 'Arial', sans-serif; background-color: #f0f0f0; margin: 0; padding: 0; color: #333; }
-    .container { width: 85%; margin: 20px auto; background-color: #fff; padding: 30px; border-radius: 8px; box-shadow: 0px 0px 15px rgba(0, 0, 0, 0.1); }
-    h1 { text-align: center; color: #0056b3; font-size: 2em; margin-bottom: 20px; }
-    .rule { margin-bottom: 30px; padding: 20px; background-color: #e9f7f7; border-left: 5px solid #007bff; border-radius: 5px; }
-    .rule h3 { color: #007bff; font-size: 1.4em; margin-bottom: 10px; }
-    .rule p { font-size: 1em; line-height: 1.6; margin: 8px 0; }
-    .key { font-weight: bold; color: #333; }
-    .erac { margin-top: 10px; background-color: #f9f9f9; padding: 15px; border-radius: 5px; }
-    .erac pre { background-color: #fff; border: 1px solid #ddd; padding: 10px; border-radius: 5px; overflow-x: auto; }
-    .erac p { margin: 5px 0; color: #555; }
-    .erac .key { color: #007bff; }
-    .erac .cardinality { font-style: italic; color: #888; }
-    .derived-erac { background-color: #f1f1f1; padding: 20px; border-radius: 5px; margin-top: 30px; }
-    .derived-erac h2 { color: #5A5A5A; font-size: 1.6em; margin-bottom: 20px; }
-    .derived-erac .entry { background-color: #fff; padding: 15px; margin-bottom: 10px; border-left: 5px solid #28a745; }
-    .derived-erac .entry h4 { color: #28a745; font-size: 1.3em; margin-bottom: 10px; }
-    .derived-erac .entry p { margin: 5px 0; color: #444; }
-</style></head><body>";
-
-echo "<div class='container'>";
-echo "<h1>Generated Business Rules</h1>";
-
-// Loop through and display each business rule
-foreach ($rules as $rule) {
-    echo "<div class='rule'>";
-    echo "<h3>Business Rule:</h3>";
-    echo "<p><span class='key'>Rule Text:</span> " . htmlspecialchars($rule["rule_text"]) . "</p>";
-
-    // ERAC components display
-    if (!empty($rule["erac"])) {
-        echo "<div class='erac'>";
-
-        // Entity
-        if (!empty($rule["erac"]["entity"])) {
-            echo "<p><span class='key'>Entity:</span> " . htmlspecialchars($rule["erac"]["entity"]) . "</p>";
-        }
-
-        // Relationship
-        if (!empty($rule["erac"]["relationship"]["name"])) {
-            echo "<p><span class='key'>Relationship Name:</span> " . htmlspecialchars($rule["erac"]["relationship"]["name"]) . "</p>";
-            echo "<p><span class='key'>Description:</span> " . htmlspecialchars($rule["erac"]["relationship"]["description"]) . "</p>";
-            echo "<p><span class='key cardinality'>Cardinality:</span> " . htmlspecialchars($rule["erac"]["relationship"]["cardinality"]) . "</p>";
-        }
-
-        // Attribute
-        if (!empty($rule["erac"]["attribute"]["name"])) {
-            echo "<p><span class='key'>Attribute Name:</span> " . htmlspecialchars($rule["erac"]["attribute"]["name"]) . "</p>";
-            echo "<p><span class='key'>Entity:</span> " . htmlspecialchars($rule["erac"]["attribute"]["entity"]) . "</p>";
-            echo "<p><span class='key'>Data Type:</span> " . htmlspecialchars($rule["erac"]["attribute"]["data_type"]) . "</p>";
-            echo "<p><span class='key'>Is Primary Key:</span> " . ($rule["erac"]["attribute"]["is_pk"] ? "Yes" : "No") . "</p>";
-            echo "<p><span class='key'>Is Foreign Key:</span> " . ($rule["erac"]["attribute"]["is_fk"] ? "Yes" : "No") . "</p>";
-        }
-
-        // Constraint
-        if (!empty($rule["erac"]["constraint"]["type"])) {
-            echo "<p><span class='key'>Constraint Type:</span> " . htmlspecialchars($rule["erac"]["constraint"]["type"]) . "</p>";
-            echo "<p><span class='key'>Description:</span> " . htmlspecialchars($rule["erac"]["constraint"]["description"]) . "</p>";
-        }
-
-        echo "</div>"; // end of ERAC
-    }
-
-    echo "</div>"; // end of rule
-}
-
-// New section for derived ERAC
-echo "<div class='derived-erac'>";
-echo "<h2>Derived ERAC Data</h2>";
-
-// Loop through and display the derived ERAC data
-foreach ($derived_erac as $entry) {
-    echo "<div class='entry'>";
-    echo "<h4>Component: " . htmlspecialchars($entry['component_name']) . "</h4>";
-    echo "<p><span class='key'>Type:</span> " . htmlspecialchars($entry['component_type']) . "</p>";
-    echo "<p><span class='key'>Description:</span> " . htmlspecialchars($entry['description']) . "</p>";
-
-    // If extra_info is available, display it as JSON
-    if (!empty($entry['extra_info'])) {
-        echo "<p><span class='key'>Extra Info:</span></p><pre>" . htmlspecialchars($entry['extra_info']) . "</pre>";
-    }
-
-    echo "</div>"; // end of entry
-}
-
-echo "</div>"; // end of derived_erac section
-
-echo "</div>"; // end of container
-echo "</body></html>";
 ?>
-<a class="next-button" href="normalization.php?project_id=<?php echo $project_id; ?>">
-    Next: Normalization Phase
-</a>
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Missing Rules & Derived ERAC</title>
+<style>
+    * { box-sizing: border-box; }
+    body {
+        font-family: 'Segoe UI', Tahoma, sans-serif;
+        background: linear-gradient(135deg, #eef2f7 0%, #e3e9f2 100%);
+        margin: 0; padding: 30px 20px 80px; color: #2c3e50;
+    }
+    .container { max-width: 1100px; margin: 0 auto; }
+
+    .page-header { text-align: center; margin-bottom: 35px; }
+    .page-header h1 { font-size: 28px; margin: 0 0 10px; color: #1f2d3d; }
+    .project-badge {
+        display: inline-block; background: #007BFF; color: #fff;
+        padding: 4px 14px; border-radius: 20px; font-size: 14px; font-weight: 600;
+    }
+
+    .stats { display: flex; gap: 15px; justify-content: center; margin-bottom: 35px; flex-wrap: wrap; }
+    .stat-card {
+        background: #fff; border-radius: 12px; padding: 18px 28px;
+        box-shadow: 0 3px 10px rgba(0,0,0,0.07); text-align: center; min-width: 130px;
+    }
+    .stat-card .number { font-size: 26px; font-weight: bold; color: #007BFF; line-height: 1; }
+    .stat-card .label {
+        font-size: 12px; color: #7a8b9a; text-transform: uppercase;
+        letter-spacing: 0.5px; margin-top: 6px;
+    }
+
+    .rule {
+        background: #fff; border-radius: 14px; padding: 22px 26px;
+        margin-bottom: 20px; box-shadow: 0 4px 14px rgba(0,0,0,0.08);
+        border-left: 5px solid #007BFF;
+        transition: transform 0.2s, box-shadow 0.2s;
+    }
+    .rule:hover { transform: translateY(-2px); box-shadow: 0 8px 22px rgba(0,0,0,0.12); }
+
+    .rule h3 {
+        color: #007BFF; font-size: 16px; margin: 0 0 10px;
+        display: flex; align-items: center; gap: 8px;
+    }
+    .rule h3::before { content: "📌"; font-size: 18px; }
+
+    .rule-text { font-size: 15px; line-height: 1.6; color: #2c3e50; margin: 8px 0 16px; }
+
+    .erac-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px; margin-top: 14px;
+    }
+
+    .erac-item {
+        background: #f7f9fc; border-radius: 10px; padding: 12px 15px;
+        border-left: 3px solid #007BFF;
+    }
+    .erac-item .label {
+        font-size: 11px; color: #7a8b9a; text-transform: uppercase;
+        letter-spacing: 0.5px; font-weight: 600; margin-bottom: 4px;
+    }
+    .erac-item .value { font-size: 13.5px; color: #2c3e50; font-weight: 500; }
+
+    .component-badge {
+        display: inline-block; padding: 3px 10px; border-radius: 12px;
+        font-size: 11px; font-weight: 600; letter-spacing: 0.3px;
+    }
+    .badge-entity       { background: #d4f5dd; color: #1e7d3b; }
+    .badge-relationship { background: #e2d9ff; color: #5b3cc4; }
+    .badge-attribute    { background: #fff3cd; color: #8a6d1a; }
+    .badge-constraint   { background: #ffd6d6; color: #b32d2d; }
+
+    .section-title {
+        font-size: 22px; color: #1f2d3d; margin: 45px 0 20px;
+        padding-bottom: 10px; border-bottom: 2px solid #d6e0eb;
+    }
+
+    .empty {
+        text-align: center; padding: 40px; color: #98a6b5;
+        background: #fff; border-radius: 12px; box-shadow: 0 3px 10px rgba(0,0,0,0.05);
+    }
+
+    .actions { text-align: right; margin-top: 40px; }
+    .next-button {
+        display: inline-block;
+        background: linear-gradient(135deg, #007BFF 0%, #0056b3 100%);
+        color: #fff; padding: 14px 32px; border-radius: 10px;
+        text-decoration: none; font-weight: 600; font-size: 15px;
+        box-shadow: 0 4px 12px rgba(0,123,255,0.35);
+        transition: transform 0.15s, box-shadow 0.15s;
+    }
+    .next-button:hover { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(0,123,255,0.45); }
+</style>
+</head>
+<body>
+
+<div class="container">
+
+    <div class="page-header">
+        <h1>🔍 Missing Rules &amp; Derived ERAC</h1>
+        <div class="project-badge">Project ID: <?= $project_id ?></div>
+    </div>
+
+    <div class="stats">
+        <div class="stat-card">
+            <div class="number"><?= count($rules) ?></div>
+            <div class="label">New Rules</div>
+        </div>
+        <div class="stat-card">
+            <div class="number"><?= count($derived_erac) ?></div>
+            <div class="label">ERAC Components</div>
+        </div>
+    </div>
+
+    <h2 class="section-title">📋 Newly Discovered Business Rules</h2>
+
+    <?php if (empty($rules)): ?>
+        <div class="empty">Yeni kural bulunamadı.</div>
+    <?php else: ?>
+        <?php foreach ($rules as $i => $rule): ?>
+            <div class="rule">
+                <h3>Rule #<?= $i + 1 ?></h3>
+                <div class="rule-text">
+                    <?= htmlspecialchars($rule["rule_text"] ?? "(no text)") ?>
+                </div>
+
+                <?php if (!empty($rule["erac"])): ?>
+                    <div class="erac-grid">
+                        <?php if (!empty($rule["erac"]["entity"])): ?>
+                            <div class="erac-item">
+                                <div class="label">Entity</div>
+                                <div class="value"><?= htmlspecialchars($rule["erac"]["entity"]) ?></div>
+                            </div>
+                        <?php endif; ?>
+
+                        <?php if (!empty($rule["erac"]["relationship"]["name"])): ?>
+                            <div class="erac-item">
+                                <div class="label">Relationship</div>
+                                <div class="value">
+                                    <?= htmlspecialchars($rule["erac"]["relationship"]["name"]) ?>
+                                    <?php if (!empty($rule["erac"]["relationship"]["cardinality"])): ?>
+                                        <br><small style="color:#7a8b9a;">Cardinality: <?= htmlspecialchars($rule["erac"]["relationship"]["cardinality"]) ?></small>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+
+                        <?php if (!empty($rule["erac"]["attribute"]["name"])): ?>
+                            <div class="erac-item">
+                                <div class="label">Attribute</div>
+                                <div class="value">
+                                    <?= htmlspecialchars($rule["erac"]["attribute"]["name"]) ?>
+                                    <br><small style="color:#7a8b9a;">
+                                        <?= htmlspecialchars($rule["erac"]["attribute"]["entity"] ?? "") ?>
+                                        · <?= htmlspecialchars($rule["erac"]["attribute"]["data_type"] ?? "") ?>
+                                    </small>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+
+                        <?php if (!empty($rule["erac"]["constraint"]["type"])): ?>
+                            <div class="erac-item">
+                                <div class="label">Constraint</div>
+                                <div class="value">
+                                    <?= htmlspecialchars($rule["erac"]["constraint"]["type"]) ?>
+                                    <br><small style="color:#7a8b9a;">
+                                        <?= htmlspecialchars($rule["erac"]["constraint"]["description"] ?? "") ?>
+                                    </small>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                <?php endif; ?>
+            </div>
+        <?php endforeach; ?>
+    <?php endif; ?>
+
+    <h2 class="section-title">🗄️ Derived ERAC Components (DB)</h2>
+
+    <?php if (empty($derived_erac)): ?>
+        <div class="empty">Veritabanında ERAC kaydı bulunamadı.</div>
+    <?php else: ?>
+        <?php foreach ($derived_erac as $entry): ?>
+            <div class="rule">
+                <h3>
+                    <span class="component-badge badge-<?= strtolower($entry['component_type']) ?>">
+                        <?= htmlspecialchars($entry['component_type']) ?>
+                    </span>
+                    <?= htmlspecialchars($entry['component_name']) ?>
+                </h3>
+                <div class="rule-text">
+                    <?= htmlspecialchars($entry['description'] ?? '') ?>
+                </div>
+                <?php if (!empty($entry['extra_info']) && $entry['extra_info'] !== '{}'): ?>
+                    <div class="erac-item" style="margin-top: 10px;">
+                        <div class="label">Extra Info</div>
+                        <div class="value" style="font-family: monospace; font-size: 12px;">
+                            <?= htmlspecialchars($entry['extra_info']) ?>
+                        </div>
+                    </div>
+                <?php endif; ?>
+            </div>
+        <?php endforeach; ?>
+    <?php endif; ?>
+
+    <div class="actions">
+        <a class="next-button" href="normalization.php?project_id=<?= $project_id ?>">
+            Next: Normalization Phase →
+        </a>
+    </div>
+
+</div>
+
+</body>
+</html>

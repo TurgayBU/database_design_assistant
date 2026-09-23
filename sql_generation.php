@@ -103,54 +103,70 @@ OUTPUT FORMAT:
 -- SAMPLE SELECT QUERIES
 ...
 ";
-
 /* -------------------------------
-   STEP 5: Call OpenAI API
+   STEP 5: Call Groq API (Chat Completions)
 -------------------------------- */
+$url   = "https://api.groq.com/openai/v1/chat/completions";
+$model = "openai/gpt-oss-120b";
+
 $data = [
-    "model" => "gpt-4o-mini",
-    "input" => [
-        [
-            "role" => "user",
-            "content" => [
-                ["type"=>"input_text","text"=>$prompt]
-            ]
-        ]
-    ]
+    "model" => $model,
+    "messages" => [
+        ["role" => "system", "content" => "You are a database design expert. Output SQL code only, with comments."],
+        ["role" => "user",   "content" => $prompt]
+    ],
+    "temperature" => 0.2,
+    "max_tokens"  => 8000
 ];
 
-$curl = curl_init("https://api.openai.com/v1/responses");
+$curl = curl_init($url);
 curl_setopt_array($curl, [
-    CURLOPT_POST => true,
+    CURLOPT_POST           => true,
     CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_HTTPHEADER => [
+    CURLOPT_HTTPHEADER     => [
         "Content-Type: application/json",
-        $api_key3// from config.php
+        "Authorization: Bearer " . $api_key3
     ],
-    CURLOPT_POSTFIELDS => json_encode($data)
+    CURLOPT_POSTFIELDS     => json_encode($data),
+    CURLOPT_TIMEOUT        => 120
 ]);
 
 $response = curl_exec($curl);
-if ($response === false) die("CURL ERROR: " . curl_error($curl));
+$httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+$curlErr  = curl_error($curl);
 curl_close($curl);
+
+if ($curlErr) {
+    die("CURL ERROR: " . htmlspecialchars($curlErr));
+}
+
+if ($httpCode !== 200) {
+    echo "<h3>Groq API Hatası (HTTP $httpCode)</h3>";
+    echo "<pre>" . htmlspecialchars($response) . "</pre>";
+    exit;
+}
 
 /* -------------------------------
    STEP 6: Extract AI output
 -------------------------------- */
 $result = json_decode($response, true);
-$outputText = "";
-if(!empty($result["output"])) {
-    foreach ($result["output"] as $item) {
-        foreach ($item["content"] as $block) {
-            if ($block["type"] === "output_text") {
-                $outputText .= $block["text"];
-            }
-        }
-    }
+
+if (!isset($result["choices"][0]["message"]["content"])) {
+    echo "<h3>Beklenmeyen cevap formatı</h3>";
+    echo "<pre>" . htmlspecialchars(print_r($result, true)) . "</pre>";
+    exit;
 }
 
-$outputText = trim($outputText);
-if ($outputText === "") die("AI OUTPUT EMPTY");
+$finishReason = $result["choices"][0]["finish_reason"] ?? "unknown";
+if ($finishReason === "length") {
+    die("⚠️ Cevap max_tokens limitine takıldı. max_tokens değerini artır.");
+}
+
+$outputText = trim($result["choices"][0]["message"]["content"]);
+
+if ($outputText === "") {
+    die("AI OUTPUT EMPTY");
+}
 
 /* -------------------------------
    STEP 7: Save & redirect
